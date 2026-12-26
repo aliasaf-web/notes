@@ -1,0 +1,922 @@
+#!/usr/bin/python3
+"""Notes — a simple native GTK 3 note-taking app for Debian 13.
+
+Each note is a portable plain-text Markdown file (*.md) in
+$XDG_DOCUMENTS_DIR/Notes (default ~/Documents/Notes). The first line
+("# Title") is the note title; the rest is the body.
+"""
+
+import datetime
+import os
+import re
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, Gio, GLib, Pango  # noqa: E402
+
+APP_ID = "io.github.aliasaf_web.notes"
+APP_NAME = "Notes"
+VERSION = "1.0"
+
+PORTAL_BUS = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PORTAL_IFACE = "org.freedesktop.portal.Settings"
+PORTAL_NAMESPACE = "org.freedesktop.appearance"
+PORTAL_KEY = "color-scheme"
+
+CSS = b"""
+.notes-title {
+    font-size: 20px;
+    font-weight: bold;
+    padding: 6px 2px;
+}
+.notes-row-title { font-weight: bold; }
+.notes-row-preview { font-size: 11px; opacity: 0.75; }
+.notes-row-time { font-size: 10px; opacity: 0.65; }
+.notes-editor { padding: 10px 4px; }
+.notes-status { font-size: 11px; opacity: 0.8; }
+.notes-empty { font-size: 13px; opacity: 0.7; }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Storage helpers
+# ---------------------------------------------------------------------------
+
+def notes_directory():
+    docs = os.environ.get("XDG_DOCUMENTS_DIR", "").strip()
+    if not docs or not os.path.isabs(docs):
+        docs = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS) or ""
+    if not docs or not os.path.isabs(docs):
+        docs = os.path.join(GLib.get_home_dir(), "Documents")
+    path = os.path.join(docs, "Notes")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def strip_heading(line):
+    return re.sub(r"^\s*#+\s*", "", line).strip()
+
+
+def title_from_text(text):
+    for line in (text or "").splitlines():
+        line = strip_heading(line)
+        if line:
+            return line[:120]
+    return "Untitled Note"
+
+
+def split_note(text):
+    text = text or ""
+    lines = text.split("\n")
+    title = title_from_text(text)
+    # Drop the first non-empty line (the heading) and one following blank line.
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx < len(lines):
+        idx += 1
+    if idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    body = "\n".join(lines[idx:]).strip("\n")
+    return title, body
+
+
+def compose_note(title, body):
+    title = (title or "").strip() or "Untitled Note"
+    body = (body or "").rstrip("\n")
+    return "# " + title.replace("\n", " ") + "\n\n" + (body + "\n" if body else "")
+
+
+def preview_from_text(text):
+    _, body = split_note(text)
+    flat = " ".join(body.split())
+    flat = re.sub(r"[*_`#>-]+", "", flat).strip()
+    return flat[:120] or "Empty note"
+
+
+def safe_filename(title):
+    name = (title or "").strip()
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if not name:
+        name = "Untitled Note"
+    return name[:72]
+
+
+def unique_path(directory, title, exclude=None):
+    stem = safe_filename(title)
+    candidate = os.path.join(directory, stem + ".md")
+    n = 2
+    while os.path.exists(candidate) and os.path.abspath(candidate) != os.path.abspath(exclude or ""):
+        candidate = os.path.join(directory, "%s (%d).md" % (stem, n))
+        n += 1
+    return candidate
+
+
+_tmp_counter = 0
+
+
+def atomic_write(path, text):
+    """Write UTF-8 text atomically so a crash never leaves a half-written note."""
+    global _tmp_counter
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    _tmp_counter += 1
+    tmp = os.path.join(directory, ".notes-tmp-%d-%d" % (os.getpid(), _tmp_counter))
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def trash_path(path):
+    return Gio.File.new_for_path(path).trash(None)
+
+
+def format_mtime(ts):
+    try:
+        dt = datetime.datetime.fromtimestamp(ts)
+    except (OSError, ValueError, OverflowError):
+        return ""
+    today = datetime.date.today()
+    day = dt.date()
+    if day == today:
+        return "Today " + dt.strftime("%H:%M")
+    if day == today - datetime.timedelta(days=1):
+        return "Yesterday " + dt.strftime("%H:%M")
+    if day.year == today.year:
+        return dt.strftime("%d %b %H:%M")
+    return dt.strftime("%d %b %Y")
+
+
+def unwrap_variant(value):
+    while isinstance(value, GLib.Variant):
+        value = value.unpack()
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Dark theme sync (GTK 3 does not follow the desktop preference itself)
+# ---------------------------------------------------------------------------
+
+class SystemTheme:
+    def __init__(self):
+        self.gtk_settings = Gtk.Settings.get_default()
+        self.portal_dark = None
+        self.dbus = None
+        self.gsettings = None
+
+    def apply(self, dark):
+        if dark is not None and self.gtk_settings is not None:
+            self.gtk_settings.set_property("gtk-application-prefer-dark-theme", bool(dark))
+
+    def from_gsettings(self):
+        if self.gsettings is None:
+            source = Gio.SettingsSchemaSource.get_default()
+            if source is None or source.lookup("org.gnome.desktop.interface", True) is None:
+                return None
+            try:
+                self.gsettings = Gio.Settings.new("org.gnome.desktop.interface")
+            except GLib.Error:
+                return None
+            self.gsettings.connect("changed::color-scheme", lambda s, k: self.update_from_gsettings())
+            self.gsettings.connect("changed::gtk-theme", lambda s, k: self.update_from_gsettings())
+        keys = self.gsettings.list_keys()
+        if "color-scheme" in keys:
+            scheme = self.gsettings.get_string("color-scheme")
+            if scheme == "prefer-dark":
+                return True
+            if scheme == "prefer-light":
+                return False
+        if "gtk-theme" in keys:
+            theme = self.gsettings.get_string("gtk-theme").lower()
+            if theme.endswith("-dark") or ":dark" in theme:
+                return True
+        return None
+
+    def update_from_gsettings(self):
+        if self.portal_dark is None:
+            self.apply(self.from_gsettings())
+
+    def on_portal_value(self, value):
+        value = unwrap_variant(value)
+        self.portal_dark = True if value == 1 else (False if value == 2 else None)
+        self.apply(self.portal_dark if self.portal_dark is not None else self.from_gsettings())
+
+    def start(self):
+        try:
+            self.dbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            self.dbus = None
+        got_portal = False
+        if self.dbus is not None:
+            args = GLib.Variant("(ss)", (PORTAL_NAMESPACE, PORTAL_KEY))
+            for method in ("ReadOne", "Read"):
+                try:
+                    result = self.dbus.call_sync(
+                        PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, method,
+                        args, GLib.VariantType("(v)"),
+                        Gio.DBusCallFlags.NONE, 1500, None)
+                    self.on_portal_value(result.unpack()[0])
+                    got_portal = True
+                    break
+                except GLib.Error:
+                    continue
+            try:
+                self.dbus.signal_subscribe(
+                    None, PORTAL_IFACE, "SettingChanged",
+                    PORTAL_PATH, PORTAL_NAMESPACE, Gio.DBusSignalFlags.NONE,
+                    self.on_setting_changed)
+            except GLib.Error:
+                pass
+        if not got_portal:
+            self.apply(self.from_gsettings())
+
+    def on_setting_changed(self, conn, sender, path, iface, signal, params):
+        namespace, key, value = params.unpack()
+        if namespace == PORTAL_NAMESPACE and key == PORTAL_KEY:
+            self.on_portal_value(value)
+
+
+# ---------------------------------------------------------------------------
+# Main window
+# ---------------------------------------------------------------------------
+
+class NotesWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        Gtk.ApplicationWindow.__init__(
+            self, application=app, title=APP_NAME,
+            default_width=1040, default_height=680)
+        self.set_icon_name("notes")
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.notes_dir = notes_directory()
+        self.current_path = None
+        self.saved_text = ""
+        self.search_term = ""
+        self._loading = False
+        self._save_timer = None
+        self._refresh_timer = None
+        self._note_rows = {}
+        self._monitor = None
+        self._monitor_callbacks = []
+
+        self.build_ui()
+        self.build_actions()
+        self.setup_monitor()
+        self.refresh_list()
+        self.connect("destroy", self.on_destroy)
+
+    # -- UI ----------------------------------------------------------------
+
+    def build_ui(self):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title(APP_NAME)
+        root.pack_start(header, False, False, 0)
+
+        btn_new = Gtk.Button.new_with_label("New Note")
+        btn_new.set_image(Gtk.Image.new_from_icon_name("document-new-symbolic", Gtk.IconSize.BUTTON))
+        btn_new.set_always_show_image(True)
+        btn_new.set_tooltip_text("New note (Ctrl+N)")
+        btn_new.connect("clicked", lambda b: self.new_note())
+        header.pack_start(btn_new)
+
+        btn_import = Gtk.Button.new_from_icon_name("document-open-symbolic", Gtk.IconSize.BUTTON)
+        btn_import.set_tooltip_text("Import text / Markdown files (Ctrl+O)")
+        btn_import.connect("clicked", lambda b: self.import_notes())
+        header.pack_end(btn_import)
+
+        btn_save = Gtk.Button.new_from_icon_name("document-save-symbolic", Gtk.IconSize.BUTTON)
+        btn_save.set_tooltip_text("Save now (Ctrl+S)")
+        btn_save.connect("clicked", lambda b: self.save_current(quiet=False))
+        header.pack_end(btn_save)
+
+        menu_btn = Gtk.MenuButton.new()
+        menu_btn.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
+        menu_btn.set_tooltip_text("Menu")
+        menu_btn.set_popup(self.build_menu())
+        header.pack_end(menu_btn)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(290)
+        paned.set_wide_handle(True)
+        root.pack_start(paned, True, True, 0)
+
+        # Left: search + note list
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        paned.pack1(left, False, False)
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Search notes...")
+        self.search_entry.connect("search-changed", self.on_search_changed)
+        left.pack_start(self.search_entry, False, False, 8)
+
+        list_scroll = Gtk.ScrolledWindow()
+        list_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-selected", self.on_row_selected)
+        list_scroll.add(self.listbox)
+        left.pack_start(list_scroll, True, True, 0)
+
+        self.count_label = Gtk.Label(label="0 notes")
+        self.count_label.set_xalign(0)
+        self.count_label.get_style_context().add_class("dim-label")
+        self.count_label.set_margin_start(10)
+        self.count_label.set_margin_bottom(8)
+        left.pack_start(self.count_label, False, False, 0)
+
+        # Right: title, toolbar, editor, status
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        paned.pack2(right, True, False)
+
+        self.title_entry = Gtk.Entry()
+        self.title_entry.set_placeholder_text("Note title")
+        self.title_entry.get_style_context().add_class("notes-title")
+        self.title_entry.connect("changed", lambda e: self.on_content_changed())
+        right.pack_start(self.title_entry, False, False, 0)
+
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        toolbar.set_border_width(4)
+        right.pack_start(toolbar, False, False, 0)
+
+        fmt_buttons = [
+            ("Bold", "format-text-bold-symbolic", "bold", "Bold (**text**)"),
+            ("Italic", "format-text-italic-symbolic", "italic", "Italic (*text*)"),
+            ("Heading", "format-text-larger-symbolic", "heading", "Heading (# text)"),
+            ("List", "format-list-bulleted-symbolic", "bullet", "Bullet list (- item)"),
+            ("Code", "format-code-symbolic", "code", "Inline code (`text`)"),
+        ]
+        for label, icon, kind, tip in fmt_buttons:
+            btn = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+            btn.set_tooltip_text(tip)
+            btn.connect("clicked", lambda b, k=kind: self.apply_format(k))
+            toolbar.pack_start(btn, False, False, 0)
+
+        spacer = Gtk.Box()
+        toolbar.pack_start(spacer, True, True, 0)
+
+        self.mono_btn = Gtk.ToggleButton.new_with_label("Mono")
+        self.mono_btn.set_tooltip_text("Toggle monospace font")
+        self.mono_btn.connect("toggled", self.on_mono_toggled)
+        toolbar.pack_end(self.mono_btn, False, False, 0)
+
+        editor_scroll = Gtk.ScrolledWindow()
+        editor_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.textview = Gtk.TextView()
+        self.textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.textview.set_left_margin(14)
+        self.textview.set_right_margin(14)
+        self.textview.set_top_margin(10)
+        self.textview.set_bottom_margin(20)
+        self.textview.get_style_context().add_class("notes-editor")
+        self.buffer = self.textview.get_buffer()
+        self.buffer.connect("changed", lambda b: self.on_content_changed())
+        editor_scroll.add(self.textview)
+        right.pack_start(editor_scroll, True, True, 0)
+
+        status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        status.set_border_width(6)
+        right.pack_start(status, False, False, 0)
+
+        self.saved_label = Gtk.Label(label="Saved")
+        self.saved_label.set_xalign(0)
+        self.saved_label.get_style_context().add_class("notes-status")
+        status.pack_start(self.saved_label, False, False, 0)
+
+        self.word_label = Gtk.Label(label="0 words")
+        self.word_label.set_xalign(0)
+        self.word_label.get_style_context().add_class("dim-label")
+        status.pack_start(self.word_label, False, False, 0)
+
+        folder_spacer = Gtk.Box()
+        status.pack_start(folder_spacer, True, True, 0)
+
+        folder_label = Gtk.Label(label=self.notes_dir)
+        folder_label.set_ellipsize(Pango.EllipsizeMode.START)
+        folder_label.get_style_context().add_class("notes-status")
+        status.pack_end(folder_label, False, False, 0)
+
+    def build_menu(self):
+        menu = Gtk.Menu()
+        def add(label, func, accel=None):
+            item = Gtk.MenuItem.new_with_label(label + ("\t" + accel if accel else ""))
+            item.connect("activate", lambda m: func())
+            menu.append(item)
+        add("Save", lambda: self.save_current(quiet=False), "Ctrl+S")
+        add("Save As / Export...", lambda: self.save_as(), "Ctrl+Shift+S")
+        menu.append(Gtk.SeparatorMenuItem())
+        add("Rename", lambda: self.rename_note())
+        add("Duplicate", lambda: self.duplicate_note())
+        add("Move to Bin", lambda: self.delete_note(), "Delete")
+        menu.append(Gtk.SeparatorMenuItem())
+        add("Import Files...", lambda: self.import_notes(), "Ctrl+O")
+        add("Open Notes Folder", lambda: self.open_folder())
+        menu.append(Gtk.SeparatorMenuItem())
+        add("About Notes", lambda: self.show_about())
+        menu.show_all()
+        return menu
+
+    def build_actions(self):
+        app = self.get_application()
+        bindings = [
+            ("new", self.new_note, "<Primary>n"),
+            ("save", lambda: self.save_current(quiet=False), "<Primary>s"),
+            ("save-as", lambda: self.save_as(), "<Primary><Shift>s"),
+            ("import", lambda: self.import_notes(), "<Primary>o"),
+            ("find", lambda: self.search_entry.grab_focus(), "<Primary>f"),
+            ("delete", lambda: self.delete_note(), "Delete"),
+        ]
+        for name, func, accel in bindings:
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda a, p, f=func: f())
+            app.add_action(action)
+            app.set_accels_for_action("app." + name, [accel])
+
+    def on_search_changed(self, entry):
+        self.search_term = entry.get_text()
+        self.refresh_list()
+
+    def setup_monitor(self):
+        self._monitor = Gio.File.new_for_path(self.notes_dir).monitor_directory(
+            Gio.FileMonitorFlags.WATCH_MOVES, None)
+        cb = lambda m, *a: self.on_dir_changed()
+        self._monitor_callbacks.append(cb)
+        self._monitor.connect("changed", cb)
+
+    def on_dir_changed(self):
+        if self._refresh_timer is not None:
+            GLib.source_remove(self._refresh_timer)
+        self._refresh_timer = GLib.timeout_add(250, self._deferred_refresh)
+
+    def _deferred_refresh(self):
+        self._refresh_timer = None
+        # If the open note was changed externally and has no unsaved edits,
+        # reload it so the editor stays in sync.
+        if self.current_path and os.path.isfile(self.current_path) and not self.is_dirty():
+            text = read_text(self.current_path)
+            if text != self.saved_text:
+                self.load_note(self.current_path, select=False)
+                return False
+        self.refresh_list()
+        return False
+
+    # -- Note list ---------------------------------------------------------
+
+    def list_notes(self):
+        result = []
+        try:
+            entries = os.scandir(self.notes_dir)
+        except OSError:
+            return result
+        with entries as it:
+            for entry in it:
+                if not entry.is_file() or entry.name.startswith("."):
+                    continue
+                if not entry.name.lower().endswith((".md", ".txt")):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                text = read_text(entry.path)
+                result.append({
+                    "path": entry.path,
+                    "title": title_from_text(text) or os.path.splitext(entry.name)[0],
+                    "preview": preview_from_text(text),
+                    "mtime": st.st_mtime,
+                    "text": text,
+                })
+        result.sort(key=lambda n: n["mtime"], reverse=True)
+        return result
+
+    def refresh_list(self, select_path=None):
+        notes = self.list_notes()
+        query = self.search_term.strip().lower()
+        shown = 0
+        for child in list(self.listbox.get_children()):
+            self.listbox.remove(child)
+        self._note_rows.clear()
+
+        for note in notes:
+            hay = (note["title"] + "\n" + note["text"]).lower()
+            if query and query not in hay:
+                continue
+            row = Gtk.ListBoxRow()
+            row.note_path = note["path"]
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.set_border_width(8)
+            title = Gtk.Label(label=note["title"], xalign=0)
+            title.set_ellipsize(Pango.EllipsizeMode.END)
+            title.get_style_context().add_class("notes-row-title")
+            box.pack_start(title, False, False, 0)
+
+            bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            preview = Gtk.Label(label=note["preview"], xalign=0)
+            preview.set_ellipsize(Pango.EllipsizeMode.END)
+            preview.get_style_context().add_class("notes-row-preview")
+            bottom.pack_start(preview, True, True, 0)
+            tm = Gtk.Label(label=format_mtime(note["mtime"]), xalign=1)
+            tm.get_style_context().add_class("notes-row-time")
+            bottom.pack_end(tm, False, False, 0)
+            box.pack_start(bottom, False, False, 0)
+            row.add(box)
+            self.listbox.add(row)
+            self._note_rows[note["path"]] = row
+            shown += 1
+
+        if shown == 0:
+            empty = Gtk.ListBoxRow()
+            empty.set_selectable(False)
+            empty.set_activatable(False)
+            lbl = Gtk.Label(label="No notes yet\nPress Ctrl+N to create one" if not query
+                            else "No matching notes")
+            lbl.set_line_wrap(True)
+            lbl.set_justify(Gtk.Justification.CENTER)
+            lbl.get_style_context().add_class("notes-empty")
+            lbl.set_margin_top(30)
+            lbl.set_margin_bottom(30)
+            empty.add(lbl)
+            self.listbox.add(empty)
+
+        self.count_label.set_label("%d note%s" % (shown, "" if shown == 1 else "s"))
+        self.listbox.show_all()
+        target = select_path or self.current_path
+        if target and target in self._note_rows:
+            self.listbox.select_row(self._note_rows[target])
+        elif notes:
+            self.listbox.select_row(self._note_rows.get(notes[0]["path"]))
+        else:
+            self.clear_editor()
+
+    def on_row_selected(self, listbox, row):
+        if row is None or not getattr(row, "note_path", None):
+            return
+        path = row.note_path
+        if path == self.current_path:
+            return
+        self.save_current()
+        self.load_note(path)
+
+    # -- Editor ------------------------------------------------------------
+
+    def clear_editor(self):
+        self._loading = True
+        self.title_entry.set_text("")
+        self.buffer.set_text("")
+        self._loading = False
+        self.current_path = None
+        self.saved_text = ""
+        self.update_status("No note selected")
+
+    def load_note(self, path, select=True):
+        self._loading = True
+        try:
+            text = read_text(path)
+            title, body = split_note(text)
+            self.title_entry.set_text(title)
+            self.buffer.set_text(body)
+            self.buffer.set_modified(False)
+            self.current_path = path
+            self.saved_text = compose_note(title, body)
+        finally:
+            self._loading = False
+        self.update_status("Saved")
+        if select and path in self._note_rows:
+            self.listbox.select_row(self._note_rows[path])
+
+    def is_dirty(self):
+        if self.current_path is None:
+            return False
+        return compose_note(self.title_entry.get_text(), self.editor_text()) != self.saved_text
+
+    def editor_text(self):
+        return self.buffer.get_text(self.buffer.get_start_iter(),
+                                    self.buffer.get_end_iter(), True)
+
+    def on_content_changed(self):
+        if self._loading:
+            return
+        self.update_status("Unsaved...")
+        if self._save_timer is not None:
+            GLib.source_remove(self._save_timer)
+        self._save_timer = GLib.timeout_add(900, self._autosave)
+
+    def _autosave(self):
+        self._save_timer = None
+        self.save_current(quiet=True)
+        return False
+
+    def save_current(self, quiet=True, refresh=True):
+        if self._loading or self.current_path is None:
+            return
+        title = self.title_entry.get_text().strip() or "Untitled Note"
+        text = compose_note(title, self.editor_text())
+        if text == self.saved_text and os.path.isfile(self.current_path):
+            self.update_status("Saved")
+            return
+        try:
+            atomic_write(self.current_path, text)
+        except OSError as exc:
+            self.show_error("Could not save note:\n" + (exc.strerror or str(exc)))
+            return
+        # Rename file if the title changed.
+        desired = unique_path(self.notes_dir, title, exclude=self.current_path)
+        if os.path.abspath(desired) != os.path.abspath(self.current_path):
+            try:
+                os.replace(self.current_path, desired)
+                self.current_path = desired
+            except OSError:
+                pass
+        self.saved_text = text
+        self.update_status("Saved")
+        if refresh:
+            self.refresh_list(select_path=self.current_path)
+
+    def update_status(self, state):
+        self.saved_label.set_label(state)
+        text = self.editor_text()
+        words = len(text.split())
+        chars = len(text)
+        self.word_label.set_label("%d word%s, %d char%s" % (
+            words, "" if words == 1 else "s", chars, "" if chars == 1 else "s"))
+
+    def apply_format(self, kind):
+        if self._loading:
+            return
+        buf = self.buffer
+        pairs = {"bold": ("**", "**"), "italic": ("*", "*"), "code": ("`", "`")}
+        prefixes = {"heading": "# ", "bullet": "- "}
+        if kind in pairs:
+            before, after = pairs[kind]
+            if buf.get_has_selection():
+                start, end = buf.get_selection_bounds()
+                selected = buf.get_text(start, end, True)
+                buf.delete(start, end)
+                buf.insert(start, before + selected + after, -1)
+            else:
+                pos = buf.get_iter_at_mark(buf.get_insert()).get_offset()
+                buf.insert_at_cursor(before + after)
+                it = buf.get_iter_at_offset(pos + len(before))
+                buf.place_cursor(it)
+            self.textview.grab_focus()
+            return
+        if kind in prefixes:
+            prefix = prefixes[kind]
+            if buf.get_has_selection():
+                start, end = buf.get_selection_bounds()
+            else:
+                start = end = buf.get_iter_at_mark(buf.get_insert())
+            s_line = start.get_line()
+            e_line = end.get_line()
+            buf.begin_user_action()
+            for line in range(s_line, e_line + 1):
+                it = buf.get_iter_at_line(line)
+                buf.insert(it, prefix, -1)
+            buf.end_user_action()
+            self.textview.grab_focus()
+
+    def on_mono_toggled(self, button):
+        use_mono = button.get_active()
+        self.textview.override_font(
+            Pango.FontDescription.from_string("Monospace" if use_mono else "Sans"))
+
+    # -- Note operations ---------------------------------------------------
+
+    def new_note(self):
+        self.save_current()
+        path = unique_path(self.notes_dir, "Untitled Note")
+        try:
+            atomic_write(path, compose_note("Untitled Note", ""))
+        except OSError as exc:
+            self.show_error("Could not create note:\n" + (exc.strerror or str(exc)))
+            return
+        self.refresh_list(select_path=path)
+        self.load_note(path)
+        self.title_entry.grab_focus()
+        self.title_entry.select_region(0, -1)
+        self.update_status("New note")
+
+    def delete_note(self):
+        if self.current_path is None:
+            return
+        title = self.title_entry.get_text().strip() or "Untitled Note"
+        if not self.confirm("Move to Bin", 'Move "%s" to the Bin?' % title, "Move to Bin"):
+            return
+        path = self.current_path
+        if self._save_timer is not None:
+            GLib.source_remove(self._save_timer)
+            self._save_timer = None
+        self.current_path = None
+        try:
+            if not trash_path(path):
+                raise OSError("file manager did not accept the note")
+        except (GLib.Error, OSError) as exc:
+            self.show_error("Could not move note to Bin:\n" + exc.message)
+            self.refresh_list()
+            return
+        self.clear_editor()
+        self.update_status("Moved to Bin")
+        self.refresh_list()
+
+    def duplicate_note(self):
+        if self.current_path is None:
+            return
+        self.save_current()
+        title = self.title_entry.get_text().strip() or "Untitled Note"
+        path = unique_path(self.notes_dir, title + " (copy)")
+        try:
+            atomic_write(path, compose_note(title + " (copy)", self.editor_text()))
+        except OSError as exc:
+            self.show_error("Could not duplicate note:\n" + (exc.strerror or str(exc)))
+            return
+        self.refresh_list(select_path=path)
+        self.load_note(path)
+        self.update_status("Duplicated")
+
+    def rename_note(self):
+        self.title_entry.grab_focus()
+        self.title_entry.select_region(0, -1)
+        self.update_status("Edit the title, then save")
+
+    def save_as(self):
+        if self.current_path is None:
+            return
+        self.save_current()
+        title = self.title_entry.get_text().strip() or "Untitled Note"
+        dialog = Gtk.FileChooserDialog(
+            title="Export Note", transient_for=self, action=Gtk.FileChooserAction.SAVE,
+            buttons=("Cancel", Gtk.ResponseType.CANCEL, "Export", Gtk.ResponseType.OK),
+            modal=True)
+        dialog.set_current_name(safe_filename(title) + ".md")
+        dialog.set_current_folder(self.notes_dir)
+        resp = dialog.run()
+        if resp == Gtk.ResponseType.OK:
+            path = dialog.get_filename()
+            try:
+                atomic_write(path, compose_note(title, self.editor_text()))
+                self.update_status("Exported")
+            except OSError as exc:
+                self.show_error("Could not export note:\n" + (exc.strerror or str(exc)))
+        dialog.destroy()
+
+    def import_notes(self):
+        dialog = Gtk.FileChooserDialog(
+            title="Import Notes", transient_for=self, action=Gtk.FileChooserAction.OPEN,
+            buttons=("Cancel", Gtk.ResponseType.CANCEL, "Import", Gtk.ResponseType.OK),
+            select_multiple=True, modal=True)
+        dialog.set_current_folder(GLib.get_home_dir())
+        filt = Gtk.FileFilter()
+        filt.set_name("Text and Markdown")
+        filt.add_pattern("*.md")
+        filt.add_pattern("*.txt")
+        filt.add_pattern("*.markdown")
+        dialog.add_filter(filt)
+        resp = dialog.run()
+        if resp == Gtk.ResponseType.OK:
+            imported = []
+            for source in dialog.get_filenames():
+                text = read_text(source)
+                title = title_from_text(text) or os.path.splitext(os.path.basename(source))[0]
+                dest = unique_path(self.notes_dir, title)
+                try:
+                    atomic_write(dest, text if text.strip() else compose_note(title, ""))
+                    imported.append(dest)
+                except OSError as exc:
+                    self.show_error("Could not import %s:\n%s" % (source, exc.strerror or str(exc)))
+            if imported:
+                self.refresh_list(select_path=imported[0])
+                self.load_note(imported[0])
+                self.update_status("Imported %d note%s" % (len(imported), "" if len(imported) == 1 else "s"))
+        dialog.destroy()
+
+    def open_folder(self):
+        try:
+            Gio.AppInfo.launch_default_for_uri(
+                Gio.File.new_for_path(self.notes_dir).get_uri(), None)
+        except GLib.Error as exc:
+            self.show_error("Could not open folder:\n" + exc.message)
+
+    def show_about(self):
+        dialog = Gtk.AboutDialog(transient_for=self, modal=True)
+        dialog.set_program_name(APP_NAME)
+        dialog.set_version(VERSION)
+        dialog.set_comments("A simple native note-taking app for Debian. Notes are plain Markdown files.")
+        dialog.set_icon_name("notes")
+        dialog.set_website("https://github.com/aliasaf-web/notes")
+        dialog.set_license_type(Gtk.License.GPL_3_0)
+        dialog.run()
+        dialog.destroy()
+
+    def confirm(self, title, text, ok_label="Delete"):
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
+            text=title)
+        dialog.format_secondary_text(text)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button(ok_label, Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        return response == Gtk.ResponseType.OK
+
+    def show_error(self, text):
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.OK,
+            text=text)
+        dialog.run()
+        dialog.destroy()
+
+    def on_destroy(self, *args):
+        if self._save_timer is not None:
+            GLib.source_remove(self._save_timer)
+            self._save_timer = None
+        self.save_current(refresh=False)
+        if self._refresh_timer is not None:
+            GLib.source_remove(self._refresh_timer)
+            self._refresh_timer = None
+        if self._monitor is not None:
+            for cb in self._monitor_callbacks:
+                self._monitor.disconnect_by_func(cb)
+            self._monitor = None
+        self._monitor_callbacks = []
+
+
+class NotesApp(Gtk.Application):
+    def __init__(self):
+        Gtk.Application.__init__(
+            self, application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.system_theme = None
+        self.start_path = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.system_theme = SystemTheme()
+        self.system_theme.start()
+
+    def do_activate(self):
+        window = self.get_active_window()
+        if window is None:
+            window = NotesWindow(self)
+            if self.start_path and os.path.isfile(self.start_path):
+                window.load_note(self.start_path)
+            window.show_all()
+        else:
+            window.present()
+
+    def do_open(self, files, hint):
+        if files:
+            self.start_path = files[0].get_path()
+        self.do_activate()
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()
+        if "--version" in args:
+            print("%s %s" % (APP_NAME, VERSION))
+            return 0
+        for arg in args[1:]:
+            if os.path.isfile(arg):
+                self.start_path = os.path.abspath(arg)
+                break
+        self.do_activate()
+        return 0
+
+
+def main():
+    app = NotesApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

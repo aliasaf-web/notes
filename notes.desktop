@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+GenericName=Note Taking
+Comment=Write and organize notes as plain Markdown files
+Exec=notes %U
+Icon=notes
+Terminal=false
+Categories=Office;
+MimeType=text/markdown;text/x-markdown;text/plain;
+StartupNotify=true
+Keywords=notes;markdown;notepad;text;editor;writing;

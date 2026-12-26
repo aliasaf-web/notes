@@ -1,0 +1,85 @@
+# Notes — a simple native note-taking app for Debian 13
+
+A lightweight GTK 3 note-taking app packaged as a real `.deb`.
+Display name: **Notes**. Command: `notes`. Version: **1.0**.
+
+## Install
+
+```sh
+sh build.sh          # produces notes_1.0_all.deb
+sudo apt install ./notes_1.0_all.deb
+```
+
+Launch **Notes** from the applications menu, or run `notes` in a terminal.
+You can also pass a `.md` / `.txt` file on the command line to open it as a note.
+
+## Storage
+
+Each note is one portable plain-text Markdown file (`*.md`) in
+`$XDG_DOCUMENTS_DIR/Notes` (default `~/Documents/Notes`). The first line,
+`# Title`, is the note title; everything after the blank line is the body.
+Files are saved atomically via a temporary file plus `os.replace`, so a crash
+cannot leave a half-written note. You can open, copy, sync or back up the folder
+with any text editor or cloud tool.
+
+Renaming a note in the title entry renames its file on save (with collision
+handling, e.g. `My Note (2).md`).
+
+## Features
+
+- **Sidebar**: all notes sorted by modification time, with title, short body
+  preview, and friendly timestamp; live search across titles and bodies
+  (`Ctrl+F` focuses search).
+- **New note** (`Ctrl+N`), **Save now** (`Ctrl+S`), **Save As / Export...**
+  (`Ctrl+Shift+S`) to any `.md` or `.txt` path.
+- **Import** (`Ctrl+O`) one or more `.txt` / `.md` / `.markdown` files; the first
+  line becomes the title if there is no `#` heading.
+- **Formatting toolbar**: bold, italic, heading, bullet list, inline code
+  (Markdown syntax around the selection or cursor), plus a monospace toggle.
+- **Word and character count**, saved/unsaved status, and the notes folder path
+  in the status bar.
+- **Debounced autosave** (900 ms after typing) plus **save on close** and save
+  when switching notes.
+- **Rename** (edit the title entry), **Duplicate**, and **Move to Bin** (`Delete`)
+  using the system Trash via GIO/GVfs.
+- **Live folder monitoring** with `Gio.FileMonitor`: notes created, edited or
+  removed outside the app appear or refresh automatically; external edits to
+  the open note are reloaded when you have no unsaved changes.
+- **Dark/light theme sync** via the freedesktop Settings portal
+  (`org.freedesktop.appearance color-scheme`) with live `SettingChanged`
+  updates and `org.gnome.desktop.interface` GSettings fallback.
+- **Icon**: blue rounded-square note/notepad with folded corner and pencil,
+  matching the visual family of Files; ships SVG + 32/48/64/128/256 PNG sizes
+  in `hicolor`.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+N` | New note |
+| `Ctrl+S` | Save now |
+| `Ctrl+Shift+S` | Save As / Export |
+| `Ctrl+O` | Import files |
+| `Ctrl+F` | Focus search |
+| `Delete` | Move current note to Bin |
+
+## Dependencies (Debian 13 / trixie)
+
+`python3`, `python3-gi`, `gir1.2-gtk-3.0`, `adwaita-icon-theme`,
+`gnome-themes-extra-data`, `hicolor-icon-theme`, `gvfs`, `gvfs-daemons`,
+`shared-mime-info`, `xdg-utils`.
+
+`gnome-themes-extra-data` supplies the `Adwaita-dark` GTK 3 theme so dark mode
+works out of the box; `gvfs`/`gvfs-daemons` provide the system Bin (Trash).
+
+## Rebuild
+
+```sh
+sh build.sh [output-directory]
+```
+
+The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## License
+
+GPL-3+ — see `/usr/share/doc/notes/copyright` after installation.
