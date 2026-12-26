@@ -1,13 +1,13 @@
 # Notes — a simple native note-taking app for Debian 13
 
 A lightweight GTK 3 note-taking app packaged as a real `.deb`.
-Display name: **Notes**. Command: `notes`. Version: **1.1**.
+Display name: **Notes**. Command: `notes`. Version: **1.2**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces notes_1.1_all.deb
-sudo apt install ./notes_1.1_all.deb
+sh build.sh          # produces notes_1.2_all.deb
+sudo apt install ./notes_1.2_all.deb
 ```
 
 Launch **Notes** from the applications menu, or run `notes` in a terminal.
@@ -82,12 +82,17 @@ The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
 
 ## Changes in 1.1
 
-Documentation-cross-referenced audit fixes (see `NOTES_FULL_AUDIT_REPORT.md`):
 - Export/Save As now asks for overwrite confirmation before replacing an existing file (GTK `GtkFileChooserDialog` guidance).
 - Fixed the Move to Bin error handler crashing with `AttributeError` on `OSError` instead of showing the real message.
 - Directory monitoring now degrades gracefully if `Gio.File.monitor_directory()` fails instead of aborting startup.
 - Monospace mode uses a CSS style class instead of the deprecated `Gtk.Widget.override_font()`.
 - Removed unused `xdg-utils` dependency, guarded `postinst` cache refresh on `configure`, wired `Gtk.SearchEntry::stop-search` (Escape clears search), and handled multiple files passed via the desktop entry's `%U` field.
+
+## Changes in 1.2
+
+- Fixed note handling for external files, edits/removals, search selection, failed saves, and Bin operations.
+- Reported unreadable imports instead of silently importing empty notes.
+- Added Documents-directory fallbacks and support for creating a build output directory.
 
 ## License
 

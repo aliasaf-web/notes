@@ -10,6 +10,7 @@ import datetime
 import os
 import re
 import sys
+import tempfile
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -18,7 +19,7 @@ from gi.repository import Gtk, Gdk, Gio, GLib, Pango  # noqa: E402
 
 APP_ID = "io.github.aliasaf_web.notes"
 APP_NAME = "Notes"
-VERSION = "1.1"
+VERSION = "1.2"
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -57,9 +58,19 @@ def notes_directory():
         os.makedirs(path, exist_ok=True)
         return path
     except OSError:
-        fallback = os.path.join(GLib.get_home_dir(), "Documents", "Notes")
-        os.makedirs(fallback, exist_ok=True)
-        return fallback
+        try:
+            fallback = os.path.join(GLib.get_home_dir(), "Documents", "Notes")
+            os.makedirs(fallback, exist_ok=True)
+            return fallback
+        except OSError:
+            try:
+                fallback = os.path.join(GLib.get_home_dir(), ".notes")
+                os.makedirs(fallback, exist_ok=True)
+                return fallback
+            except OSError:
+                fallback = os.path.join(tempfile.gettempdir(), "notes-" + str(os.getuid()))
+                os.makedirs(fallback, exist_ok=True)
+                return fallback
 
 
 def strip_heading(line):
@@ -148,11 +159,8 @@ def atomic_write(path, text):
 
 
 def read_text(path):
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            return handle.read()
-    except OSError:
-        return ""
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        return handle.read()
 
 
 def trash_path(path):
@@ -470,7 +478,7 @@ class NotesWindow(Gtk.ApplicationWindow):
 
     def on_search_changed(self, entry):
         self.search_term = entry.get_text()
-        self.refresh_list()
+        self.refresh_list(select_current=False)
 
     def on_stop_search(self, entry):
         entry.set_text("")
@@ -494,13 +502,22 @@ class NotesWindow(Gtk.ApplicationWindow):
 
     def _deferred_refresh(self):
         self._refresh_timer = None
+        if self.current_path and not os.path.isfile(self.current_path):
+            self.clear_editor()
+            self.refresh_list()
+            return False
         # If the open note was changed externally and has no unsaved edits,
         # reload it so the editor stays in sync.
         if self.current_path and os.path.isfile(self.current_path) and not self.is_dirty():
-            text = read_text(self.current_path)
-            if text != self.saved_text:
+            try:
+                text = read_text(self.current_path)
+            except OSError:
+                text = None
+            if text is not None and text != self.saved_text:
                 self.load_note(self.current_path, select=False)
                 return False
+            if text is None:
+                self.clear_editor()
         self.refresh_list()
         return False
 
@@ -522,7 +539,10 @@ class NotesWindow(Gtk.ApplicationWindow):
                     st = entry.stat()
                 except OSError:
                     continue
-                text = read_text(entry.path)
+                try:
+                    text = read_text(entry.path)
+                except OSError:
+                    continue
                 result.append({
                     "path": entry.path,
                     "title": title_from_text(text) or os.path.splitext(entry.name)[0],
@@ -533,7 +553,7 @@ class NotesWindow(Gtk.ApplicationWindow):
         result.sort(key=lambda n: n["mtime"], reverse=True)
         return result
 
-    def refresh_list(self, select_path=None):
+    def refresh_list(self, select_path=None, select_current=True):
         notes = self.list_notes()
         query = self.search_term.strip().lower()
         shown = 0
@@ -584,12 +604,11 @@ class NotesWindow(Gtk.ApplicationWindow):
 
         self.count_label.set_label("%d note%s" % (shown, "" if shown == 1 else "s"))
         self.listbox.show_all()
-        target = select_path or self.current_path
+        target = select_path if select_path is not None else (
+            self.current_path if select_current else None)
         if target and target in self._note_rows:
             self.listbox.select_row(self._note_rows[target])
-        elif notes:
-            self.listbox.select_row(self._note_rows.get(notes[0]["path"]))
-        else:
+        elif not target and select_current and self.current_path is None:
             self.clear_editor()
 
     def on_row_selected(self, listbox, row):
@@ -598,7 +617,9 @@ class NotesWindow(Gtk.ApplicationWindow):
         path = row.note_path
         if path == self.current_path:
             return
-        self.save_current()
+        if not self.save_current():
+            self.refresh_list(select_path=self.current_path)
+            return
         self.load_note(path)
 
     # -- Editor ------------------------------------------------------------
@@ -615,7 +636,11 @@ class NotesWindow(Gtk.ApplicationWindow):
     def load_note(self, path, select=True):
         self._loading = True
         try:
-            text = read_text(path)
+            try:
+                text = read_text(path)
+            except OSError as exc:
+                self.show_error("Could not open note:\n" + (exc.strerror or str(exc)))
+                return
             title, body = split_note(text)
             self.title_entry.set_text(title)
             self.buffer.set_text(body)
@@ -652,29 +677,35 @@ class NotesWindow(Gtk.ApplicationWindow):
 
     def save_current(self, quiet=True, refresh=True):
         if self._loading or self.current_path is None:
-            return
+            return True
         title = self.title_entry.get_text().strip() or "Untitled Note"
         text = compose_note(title, self.editor_text())
         if text == self.saved_text and os.path.isfile(self.current_path):
             self.update_status("Saved")
-            return
+            return True
+        desired = unique_path(self.notes_dir, title, exclude=self.current_path)
         try:
-            atomic_write(self.current_path, text)
+            atomic_write(desired, text)
         except OSError as exc:
             self.show_error("Could not save note:\n" + (exc.strerror or str(exc)))
-            return
-        # Rename file if the title changed.
-        desired = unique_path(self.notes_dir, title, exclude=self.current_path)
-        if os.path.abspath(desired) != os.path.abspath(self.current_path):
+            return False
+        old_path = self.current_path
+        self.current_path = desired
+        self.saved_text = text
+        if os.path.abspath(desired) != os.path.abspath(old_path):
             try:
-                os.replace(self.current_path, desired)
-                self.current_path = desired
-            except OSError:
-                pass
+                os.unlink(old_path)
+            except OSError as exc:
+                self.show_error(
+                    "The note was saved as:\n%s\n\n"
+                    "But the old file could not be removed:\n%s" %
+                    (desired, exc.strerror or str(exc)))
+        self.current_path = desired
         self.saved_text = text
         self.update_status("Saved")
         if refresh:
             self.refresh_list(select_path=self.current_path)
+        return True
 
     def update_status(self, state):
         self.saved_label.set_label(state)
@@ -729,7 +760,8 @@ class NotesWindow(Gtk.ApplicationWindow):
     # -- Note operations ---------------------------------------------------
 
     def new_note(self):
-        self.save_current()
+        if not self.save_current():
+            return
         path = unique_path(self.notes_dir, "Untitled Note")
         try:
             atomic_write(path, compose_note("Untitled Note", ""))
@@ -744,6 +776,8 @@ class NotesWindow(Gtk.ApplicationWindow):
 
     def delete_note(self):
         if self.current_path is None:
+            return
+        if not self.save_current():
             return
         title = self.title_entry.get_text().strip() or "Untitled Note"
         if not self.confirm("Move to Bin", 'Move "%s" to the Bin?' % title, "Move to Bin"):
@@ -768,7 +802,8 @@ class NotesWindow(Gtk.ApplicationWindow):
     def duplicate_note(self):
         if self.current_path is None:
             return
-        self.save_current()
+        if not self.save_current():
+            return
         title = self.title_entry.get_text().strip() or "Untitled Note"
         path = unique_path(self.notes_dir, title + " (copy)")
         try:
@@ -788,7 +823,8 @@ class NotesWindow(Gtk.ApplicationWindow):
     def save_as(self):
         if self.current_path is None:
             return
-        self.save_current()
+        if not self.save_current():
+            return
         title = self.title_entry.get_text().strip() or "Untitled Note"
         dialog = Gtk.FileChooserDialog(
             title="Export Note", transient_for=self, action=Gtk.FileChooserAction.SAVE,
@@ -808,7 +844,11 @@ class NotesWindow(Gtk.ApplicationWindow):
         dialog.destroy()
 
     def import_file(self, source):
-        text = read_text(source)
+        try:
+            text = read_text(source)
+        except OSError as exc:
+            self.show_error("Could not import %s:\n%s" % (source, exc.strerror or str(exc)))
+            return None
         title = title_from_text(text) or os.path.splitext(os.path.basename(source))[0]
         dest = unique_path(self.notes_dir, title)
         try:
@@ -842,6 +882,37 @@ class NotesWindow(Gtk.ApplicationWindow):
                 self.load_note(imported[0])
                 self.update_status("Imported %d note%s" % (len(imported), "" if len(imported) == 1 else "s"))
         dialog.destroy()
+
+    def open_paths(self, paths):
+        if not paths:
+            return
+        if not self.save_current():
+            return
+
+        normalized = [os.path.abspath(path) for path in paths if os.path.isfile(path)]
+        if not normalized:
+            return
+        first = normalized[0]
+        notes_root = os.path.abspath(self.notes_dir)
+
+        def destination(path):
+            absolute = os.path.abspath(path)
+            try:
+                if os.path.commonpath([absolute, notes_root]) == notes_root:
+                    return absolute
+            except ValueError:
+                pass
+            return self.import_file(absolute)
+
+        dest = destination(first)
+        if dest is None:
+            return
+        for extra in normalized[1:]:
+            destination(extra)
+
+        self.refresh_list(select_path=dest)
+        self.load_note(dest)
+        self.update_status("Opened")
 
     def open_folder(self):
         try:
@@ -920,11 +991,11 @@ class NotesApp(Gtk.Application):
             self.start_paths = []
             window.show_all()
             if paths:
-                window.load_note(paths[0])
-                for extra in paths[1:]:
-                    window.import_file(extra)
-                window.refresh_list(select_path=paths[0])
+                window.open_paths(paths)
         else:
+            if self.start_paths:
+                window.open_paths(self.start_paths)
+                self.start_paths = []
             window.present()
 
     def do_open(self, files, hint):

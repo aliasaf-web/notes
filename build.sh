@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the real Debian package: notes_1.1_all.deb
+# Build the real Debian package: notes_1.2_all.deb
 set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -7,6 +7,7 @@ OUT="${1:-$ROOT}"
 PKG="$ROOT/pkg"
 
 rm -rf "$PKG"
+mkdir -p "$OUT"
 mkdir -p "$PKG/DEBIAN" \
          "$PKG/usr/bin" \
          "$PKG/usr/share/applications" \
@@ -29,7 +30,7 @@ done
 # Control metadata
 cat > "$PKG/DEBIAN/control" <<'EOF'
 Package: notes
-Version: 1.1
+Version: 1.2
 Section: office
 Priority: optional
 Architecture: all
@@ -106,5 +107,5 @@ License: GPL-3+
  License version 3 can be found in /usr/share/common-licenses/GPL-3.
 EOF
 
-dpkg-deb --root-owner-group --build "$PKG" "$OUT/notes_1.1_all.deb"
-echo "Built: $OUT/notes_1.1_all.deb"
+dpkg-deb --root-owner-group --build "$PKG" "$OUT/notes_1.2_all.deb"
+echo "Built: $OUT/notes_1.2_all.deb"
