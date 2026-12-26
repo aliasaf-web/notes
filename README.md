@@ -1,13 +1,13 @@
 # Notes — a simple native note-taking app for Debian 13
 
 A lightweight GTK 3 note-taking app packaged as a real `.deb`.
-Display name: **Notes**. Command: `notes`. Version: **1.0**.
+Display name: **Notes**. Command: `notes`. Version: **1.1**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces notes_1.0_all.deb
-sudo apt install ./notes_1.0_all.deb
+sh build.sh          # produces notes_1.1_all.deb
+sudo apt install ./notes_1.1_all.deb
 ```
 
 Launch **Notes** from the applications menu, or run `notes` in a terminal.
@@ -67,7 +67,7 @@ handling, e.g. `My Note (2).md`).
 
 `python3`, `python3-gi`, `gir1.2-gtk-3.0`, `adwaita-icon-theme`,
 `gnome-themes-extra-data`, `hicolor-icon-theme`, `gvfs`, `gvfs-daemons`,
-`shared-mime-info`, `xdg-utils`.
+`shared-mime-info`.
 
 `gnome-themes-extra-data` supplies the `Adwaita-dark` GTK 3 theme so dark mode
 works out of the box; `gvfs`/`gvfs-daemons` provide the system Bin (Trash).
@@ -79,6 +79,15 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.1
+
+Documentation-cross-referenced audit fixes (see `NOTES_FULL_AUDIT_REPORT.md`):
+- Export/Save As now asks for overwrite confirmation before replacing an existing file (GTK `GtkFileChooserDialog` guidance).
+- Fixed the Move to Bin error handler crashing with `AttributeError` on `OSError` instead of showing the real message.
+- Directory monitoring now degrades gracefully if `Gio.File.monitor_directory()` fails instead of aborting startup.
+- Monospace mode uses a CSS style class instead of the deprecated `Gtk.Widget.override_font()`.
+- Removed unused `xdg-utils` dependency, guarded `postinst` cache refresh on `configure`, wired `Gtk.SearchEntry::stop-search` (Escape clears search), and handled multiple files passed via the desktop entry's `%U` field.
 
 ## License
 

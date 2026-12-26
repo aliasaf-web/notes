@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the real Debian package: notes_1.0_all.deb
+# Build the real Debian package: notes_1.1_all.deb
 set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -29,11 +29,11 @@ done
 # Control metadata
 cat > "$PKG/DEBIAN/control" <<'EOF'
 Package: notes
-Version: 1.0
+Version: 1.1
 Section: office
 Priority: optional
 Architecture: all
-Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-3.0, adwaita-icon-theme, gnome-themes-extra-data, hicolor-icon-theme, gvfs, gvfs-daemons, shared-mime-info, xdg-utils
+Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-3.0, adwaita-icon-theme, gnome-themes-extra-data, hicolor-icon-theme, gvfs, gvfs-daemons, shared-mime-info
 Maintainer: aliasaf-web <aliasaf-web@users.noreply.github.com>
 Homepage: https://github.com/aliasaf-web/notes
 Vcs-Git: https://github.com/aliasaf-web/notes.git
@@ -53,13 +53,15 @@ EOF
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
-fi
-if command -v update-icon-caches >/dev/null 2>&1; then
-    update-icon-caches /usr/share/icons/hicolor >/dev/null 2>&1 || true
-elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+if [ "$1" = configure ]; then
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+    fi
+    if command -v update-icon-caches >/dev/null 2>&1; then
+        update-icon-caches /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+    fi
 fi
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst"
@@ -104,5 +106,5 @@ License: GPL-3+
  License version 3 can be found in /usr/share/common-licenses/GPL-3.
 EOF
 
-dpkg-deb --root-owner-group --build "$PKG" "$OUT/notes_1.0_all.deb"
-echo "Built: $OUT/notes_1.0_all.deb"
+dpkg-deb --root-owner-group --build "$PKG" "$OUT/notes_1.1_all.deb"
+echo "Built: $OUT/notes_1.1_all.deb"
