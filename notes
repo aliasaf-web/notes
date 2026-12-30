@@ -53,24 +53,16 @@ def notes_directory():
         docs = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS) or ""
     if not docs or not os.path.isabs(docs):
         docs = os.path.join(GLib.get_home_dir(), "Documents")
-    path = os.path.join(docs, "Notes")
-    try:
-        os.makedirs(path, exist_ok=True)
-        return path
-    except OSError:
+    home = GLib.get_home_dir()
+    candidates = [os.path.join(docs, "Notes"), os.path.join(home, "Documents", "Notes"),
+                  os.path.join(home, ".notes")]
+    for path in dict.fromkeys(candidates):
         try:
-            fallback = os.path.join(GLib.get_home_dir(), "Documents", "Notes")
-            os.makedirs(fallback, exist_ok=True)
-            return fallback
-        except OSError:
-            try:
-                fallback = os.path.join(GLib.get_home_dir(), ".notes")
-                os.makedirs(fallback, exist_ok=True)
-                return fallback
-            except OSError:
-                fallback = os.path.join(tempfile.gettempdir(), "notes-" + str(os.getuid()))
-                os.makedirs(fallback, exist_ok=True)
-                return fallback
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            return path
+        except OSError as exc:
+            error = exc
+    raise error
 
 
 def strip_heading(line):
@@ -81,7 +73,7 @@ def title_from_text(text):
     for line in (text or "").splitlines():
         line = strip_heading(line)
         if line:
-            return line[:120]
+            return line
     return "Untitled Note"
 
 
@@ -120,47 +112,68 @@ def safe_filename(title):
     name = re.sub(r"\s+", " ", name).strip(" .")
     if not name:
         name = "Untitled Note"
-    return name[:72]
+    return name[:72].encode("utf-8")[:230].decode("utf-8", "ignore")
 
 
 def unique_path(directory, title, exclude=None):
     stem = safe_filename(title)
     candidate = os.path.join(directory, stem + ".md")
     n = 2
-    while os.path.exists(candidate) and os.path.abspath(candidate) != os.path.abspath(exclude or ""):
+    while os.path.lexists(candidate) and os.path.abspath(candidate) != os.path.abspath(exclude or ""):
         candidate = os.path.join(directory, "%s (%d).md" % (stem, n))
         n += 1
     return candidate
 
 
-_tmp_counter = 0
+class NoteChanged(Exception):
+    pass
 
 
-def atomic_write(path, text):
-    """Write UTF-8 text atomically so a crash never leaves a half-written note."""
-    global _tmp_counter
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    _tmp_counter += 1
-    tmp = os.path.join(directory, ".notes-tmp-%d-%d" % (os.getpid(), _tmp_counter))
+def check_original(path, original):
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
+        with open(path, "rb") as handle:
+            if handle.read() != original:
+                raise NoteChanged
+    except FileNotFoundError:
+        raise NoteChanged from None
+
+
+def atomic_write(path, text, *, overwrite=False, expected=None):
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, name = tempfile.mkstemp(dir=directory, prefix=".notes-tmp-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        if expected is not None:
+            check_original(path, expected)
+        if overwrite:
+            os.replace(name, path)
+        else:
+            # Publish a complete file only if the destination is still free.
+            os.link(name, path)
     finally:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def read_note(path):
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OSError(f"{path} is not valid UTF-8. Convert a copy to UTF-8 first.") from exc
+    if "\0" in text:
+        raise OSError(f"{path} contains binary data.")
+    return text.replace("\r\n", "\n").replace("\r", "\n"), raw
 
 
 def read_text(path):
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        return handle.read()
+    return read_note(path)[0]
 
 
 def trash_path(path):
@@ -299,6 +312,7 @@ class NotesWindow(Gtk.ApplicationWindow):
         self.build_actions()
         self.setup_monitor()
         self.refresh_list()
+        self.connect("delete-event", self.on_close)
         self.connect("destroy", self.on_destroy)
 
     # -- UI ----------------------------------------------------------------
@@ -379,7 +393,7 @@ class NotesWindow(Gtk.ApplicationWindow):
         self.title_entry.connect("changed", lambda e: self.on_content_changed())
         right.pack_start(self.title_entry, False, False, 0)
 
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        toolbar = self.toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         toolbar.set_border_width(4)
         right.pack_start(toolbar, False, False, 0)
 
@@ -502,22 +516,17 @@ class NotesWindow(Gtk.ApplicationWindow):
 
     def _deferred_refresh(self):
         self._refresh_timer = None
-        if self.current_path and not os.path.isfile(self.current_path):
-            self.clear_editor()
-            self.refresh_list()
-            return False
-        # If the open note was changed externally and has no unsaved edits,
-        # reload it so the editor stays in sync.
-        if self.current_path and os.path.isfile(self.current_path) and not self.is_dirty():
+        if self.current_path and not self.is_dirty():
             try:
-                text = read_text(self.current_path)
+                check_original(self.current_path, self.original)
+            except NoteChanged:
+                if os.path.isfile(self.current_path):
+                    self.load_note(self.current_path, select=False)
+                else:
+                    self.clear_editor()
             except OSError:
-                text = None
-            if text is not None and text != self.saved_text:
-                self.load_note(self.current_path, select=False)
-                return False
-            if text is None:
-                self.clear_editor()
+                self.update_status("Cannot read note")
+        # Dirty editors retain their text. Saving checks for conflicts again.
         self.refresh_list()
         return False
 
@@ -631,17 +640,25 @@ class NotesWindow(Gtk.ApplicationWindow):
         self._loading = False
         self.current_path = None
         self.saved_text = ""
+        self.title_entry.set_sensitive(False)
+        self.textview.set_sensitive(False)
+        self.toolbar.set_sensitive(False)
         self.update_status("No note selected")
 
     def load_note(self, path, select=True):
         self._loading = True
         try:
             try:
-                text = read_text(path)
+                text, original = read_note(path)
             except OSError as exc:
                 self.show_error("Could not open note:\n" + (exc.strerror or str(exc)))
                 return
             title, body = split_note(text)
+            self.original = original
+            self.saved_title = title
+            self.title_entry.set_sensitive(True)
+            self.textview.set_sensitive(True)
+            self.toolbar.set_sensitive(True)
             self.title_entry.set_text(title)
             self.buffer.set_text(body)
             self.buffer.set_modified(False)
@@ -680,31 +697,45 @@ class NotesWindow(Gtk.ApplicationWindow):
             return True
         title = self.title_entry.get_text().strip() or "Untitled Note"
         text = compose_note(title, self.editor_text())
-        if text == self.saved_text and os.path.isfile(self.current_path):
+        if text == self.saved_text:
             self.update_status("Saved")
             return True
-        desired = unique_path(self.notes_dir, title, exclude=self.current_path)
+        old = self.current_path
+        desired = old
+        recovered = False
+        warning = None
         try:
-            atomic_write(desired, text)
+            try:
+                check_original(old, self.original)
+                if title != self.saved_title:
+                    desired = unique_path(self.notes_dir, title, exclude=old)
+                if desired == old:
+                    atomic_write(old, text, overwrite=True, expected=self.original)
+                else:
+                    atomic_write(desired, text)
+                    try:
+                        check_original(old, self.original)
+                        os.unlink(old)
+                    except (NoteChanged, OSError):
+                        warning = "Saved the renamed note. The original changed or could not be removed."
+            except NoteChanged:
+                desired = unique_path(self.notes_dir, "Recovered - " + title)
+                atomic_write(desired, text)
+                recovered = True
+                warning = "The original changed or moved. Your edits were saved separately in:\n" + desired
         except OSError as exc:
+            self.update_status("Save failed")
             self.show_error("Could not save note:\n" + (exc.strerror or str(exc)))
             return False
-        old_path = self.current_path
         self.current_path = desired
+        self.saved_title = title
         self.saved_text = text
-        if os.path.abspath(desired) != os.path.abspath(old_path):
-            try:
-                os.unlink(old_path)
-            except OSError as exc:
-                self.show_error(
-                    "The note was saved as:\n%s\n\n"
-                    "But the old file could not be removed:\n%s" %
-                    (desired, exc.strerror or str(exc)))
-        self.current_path = desired
-        self.saved_text = text
-        self.update_status("Saved")
+        self.original = text.encode("utf-8")
+        self.update_status("Recovered" if recovered else "Saved")
         if refresh:
-            self.refresh_list(select_path=self.current_path)
+            self.refresh_list(select_path=desired)
+        if warning:
+            self.show_error(warning)
         return True
 
     def update_status(self, state):
@@ -786,7 +817,11 @@ class NotesWindow(Gtk.ApplicationWindow):
         if self._save_timer is not None:
             GLib.source_remove(self._save_timer)
             self._save_timer = None
-        self.current_path = None
+        try:
+            check_original(path, self.original)
+        except (NoteChanged, OSError):
+            self.show_error("The note changed or is unavailable. Reopen it before moving it to the Bin.")
+            return
         try:
             if not trash_path(path):
                 raise OSError("file manager did not accept the note")
@@ -823,8 +858,6 @@ class NotesWindow(Gtk.ApplicationWindow):
     def save_as(self):
         if self.current_path is None:
             return
-        if not self.save_current():
-            return
         title = self.title_entry.get_text().strip() or "Untitled Note"
         dialog = Gtk.FileChooserDialog(
             title="Export Note", transient_for=self, action=Gtk.FileChooserAction.SAVE,
@@ -837,7 +870,11 @@ class NotesWindow(Gtk.ApplicationWindow):
         if resp == Gtk.ResponseType.OK:
             path = dialog.get_filename()
             try:
-                atomic_write(path, compose_note(title, self.editor_text()))
+                if os.path.abspath(path) == os.path.abspath(self.current_path):
+                    self.save_current(quiet=False)
+                    dialog.destroy()
+                    return
+                atomic_write(path, compose_note(title, self.editor_text()), overwrite=True)
                 self.update_status("Exported")
             except OSError as exc:
                 self.show_error("Could not export note:\n" + (exc.strerror or str(exc)))
@@ -859,6 +896,8 @@ class NotesWindow(Gtk.ApplicationWindow):
             return None
 
     def import_notes(self):
+        if not self.save_current():
+            return
         dialog = Gtk.FileChooserDialog(
             title="Import Notes", transient_for=self, action=Gtk.FileChooserAction.OPEN,
             buttons=("Cancel", Gtk.ResponseType.CANCEL, "Import", Gtk.ResponseType.OK),
@@ -955,11 +994,13 @@ class NotesWindow(Gtk.ApplicationWindow):
         dialog.run()
         dialog.destroy()
 
+    def on_close(self, *args):
+        return not self.save_current(refresh=False)
+
     def on_destroy(self, *args):
         if self._save_timer is not None:
             GLib.source_remove(self._save_timer)
             self._save_timer = None
-        self.save_current(refresh=False)
         if self._refresh_timer is not None:
             GLib.source_remove(self._refresh_timer)
             self._refresh_timer = None
@@ -986,7 +1027,17 @@ class NotesApp(Gtk.Application):
     def do_activate(self):
         window = self.get_active_window()
         if window is None:
-            window = NotesWindow(self)
+            try:
+                window = NotesWindow(self)
+            except OSError as exc:
+                dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                           buttons=Gtk.ButtonsType.CLOSE,
+                                           text="Cannot create a persistent notes folder.")
+                dialog.format_secondary_text(str(exc))
+                dialog.run()
+                dialog.destroy()
+                self.quit()
+                return
             paths = [p for p in self.start_paths if p and os.path.isfile(p)]
             self.start_paths = []
             window.show_all()

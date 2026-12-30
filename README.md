@@ -18,8 +18,10 @@ You can also pass a `.md` / `.txt` file on the command line to open it as a note
 Each note is one portable plain-text Markdown file (`*.md`) in
 `$XDG_DOCUMENTS_DIR/Notes` (default `~/Documents/Notes`). The first line,
 `# Title`, is the note title; everything after the blank line is the body.
-Files are saved atomically via a temporary file plus `os.replace`, so a crash
-cannot leave a half-written note. You can open, copy, sync or back up the folder
+Notes are saved through a private temporary file. New files use a hard link
+to avoid overwriting a newly occupied name. Existing files use atomic replacement.
+Use a filesystem that supports hard links. New notes directories use mode 0700,
+and saved files use 0600. Existing directory permissions are unchanged. You can open, copy, sync or back up the folder
 with any text editor or cloud tool.
 
 Renaming a note in the title entry renames its file on save (with collision
@@ -78,7 +80,25 @@ works out of the box; `gvfs`/`gvfs-daemons` provide the system Bin (Trash).
 sh build.sh [output-directory]
 ```
 
-The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+The script stages `pkg/` and runs `dpkg-deb --build`. Requires a POSIX shell, coreutils and `dpkg-deb`.
+
+## Recovery and troubleshooting (unreleased)
+
+If another editor or sync service changes, moves or deletes a note while you
+have unsaved edits, Notes saves your version separately and shows its path.
+Look for a file starting with `Recovered - ` in the notes folder. The sidebar
+shows the original title. Compare both versions before deleting either one.
+Avoid simultaneous writes as another writer can still change a file between
+the final check and replacement or removal.
+
+If saving fails, closing is cancelled. Use **Save As / Export** to copy the
+buffer to another writable location. Convert non-UTF-8 imports to UTF-8 first.
+If the configured Documents folder cannot be created, check
+`~/Documents/Notes` and then `~/.notes`. Notes no longer uses temporary
+storage as a fallback. If you previously used that fallback, check your
+system temporary directory for `notes-UID` and copy any notes to permanent storage.
+
+Run `/usr/bin/python3 -m unittest -v` with the GTK dependencies installed.
 
 ## Changes in 1.1
 
@@ -96,4 +116,4 @@ The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
 
 ## License
 
-GPL-3+ — see `/usr/share/doc/notes/copyright` after installation.
+GPL-3+ — see [LICENSE](LICENSE) or `/usr/share/doc/notes/copyright` after installation.
