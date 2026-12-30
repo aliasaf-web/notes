@@ -1,0 +1,22 @@
+name: Check Notes
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-3.0 desktop-file-utils
+      - name: Check application and package
+        run: |
+          python3 -m py_compile notes
+          python3 -m unittest -v
+          desktop-file-validate notes.desktop
+          sh build.sh dist
+          dpkg-deb -x dist/*.deb unpacked
+          cmp notes unpacked/usr/bin/notes
